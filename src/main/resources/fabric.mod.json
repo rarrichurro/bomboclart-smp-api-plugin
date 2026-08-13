@@ -1,0 +1,29 @@
+{
+	"schemaVersion": 1,
+	"id": "smpapi",
+	"version": "${version}",
+	"name": "Bomboclart SMP API",
+	"description": "Server-side HTTP + WebSocket API for the Bomboclart SMP website: a live feed of join/leave/death/advancement/chat events, and site-to-game chat relaying with a nickname chosen on the site.",
+	"authors": [
+		"rarrichurro"
+	],
+	"contact": {
+		"sources": "https://github.com/rarrichurro/bomboclart-smp-api-plugin"
+	},
+	"license": "MIT",
+	"environment": "*",
+	"entrypoints": {
+		"main": [
+			"com.pondeplu.smpapi.SmpApiMod"
+		]
+	},
+	"mixins": [
+		"smpapi.mixins.json"
+	],
+	"depends": {
+		"fabricloader": ">=${loader_version}",
+		"minecraft": "~${minecraft_version}",
+		"java": ">=21",
+		"fabric-api": "*"
+	}
+}

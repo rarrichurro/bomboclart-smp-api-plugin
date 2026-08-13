@@ -1,0 +1,431 @@
+package com.pondeplu.smpapi.game;
+
+import java.io.IOException;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.mojang.serialization.JsonOps;
+
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+import net.minecraft.advancement.AdvancementDisplay;
+import net.minecraft.advancement.AdvancementEntry;
+import net.minecraft.advancement.AdvancementFrame;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.damage.DamageSource;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.text.Text;
+import net.minecraft.text.TextCodecs;
+
+import com.pondeplu.smpapi.ApiBackend;
+import com.pondeplu.smpapi.SmpApiConfig;
+import com.pondeplu.smpapi.SmpApiMod;
+import com.pondeplu.smpapi.feed.EventBus;
+import com.pondeplu.smpapi.http.ApiServer;
+
+/**
+ * The game side of the mod: turns Minecraft events into feed entries and site messages into chat.
+ *
+ * <p>Everything the HTTP threads can ask for is answered from data this class keeps up to date on
+ * the server thread ({@link #online}, {@link #maxPlayers}), so no socket thread ever walks a live
+ * Minecraft data structure. The one call that goes the other way — chat — is handed back to the
+ * server thread with {@link MinecraftServer#execute}.
+ */
+public final class GameBridge implements ApiBackend {
+	/** Matches a legacy colour code written with {@code &}, e.g. {@code &c}. */
+	private static final Pattern AMPERSAND_CODE = Pattern.compile("&([0-9a-fk-orA-FK-OR])");
+	private static final Pattern PLACEHOLDER = Pattern.compile("%(nickname|message)%");
+	/** Formatting codes in already-rendered text, stripped for the plain-text field. */
+	private static final Pattern SECTION_CODE = Pattern.compile("§[0-9a-fk-orA-FK-OR]");
+
+	private final SmpApiConfig config;
+	private final EventBus bus;
+	private final ApiServer apiServer;
+	private final ModCatalog modCatalog = new ModCatalog();
+	private final String modVersion;
+	private final String minecraftVersion;
+
+	/** Online players, maintained on the server thread, read by API threads. */
+	private final Map<UUID, JsonObject> online = new ConcurrentHashMap<>();
+
+	private volatile MinecraftServer server;
+	private volatile int maxPlayers;
+	private volatile long startedAtMillis;
+
+	public GameBridge(SmpApiConfig config, EventBus bus, String modVersion, String minecraftVersion) {
+		this.config = config;
+		this.bus = bus;
+		this.modVersion = modVersion;
+		this.minecraftVersion = minecraftVersion;
+		this.apiServer = new ApiServer(config, bus, this, modVersion, minecraftVersion);
+	}
+
+	public EventBus bus() {
+		return bus;
+	}
+
+	// -- lifecycle --------------------------------------------------------------------------
+
+	public void register() {
+		ServerLifecycleEvents.SERVER_STARTED.register(this::onServerStarted);
+		ServerLifecycleEvents.SERVER_STOPPING.register(this::onServerStopping);
+
+		if (config.events.join) {
+			ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> onJoin(handler.player));
+		}
+
+		if (config.events.leave) {
+			ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> onLeave(handler.player));
+		}
+
+		if (config.events.chat) {
+			ServerMessageEvents.CHAT_MESSAGE.register((message, sender, params) ->
+					onChat(sender, message.getSignedContent()));
+		}
+
+		// Deaths and advancements arrive through the two mixins, which call back into this class.
+	}
+
+	private void onServerStarted(MinecraftServer server) {
+		this.server = server;
+		this.maxPlayers = server.getPlayerManager().getMaxPlayerCount();
+		this.startedAtMillis = System.currentTimeMillis();
+
+		try {
+			apiServer.start();
+		} catch (IOException e) {
+			SmpApiMod.LOGGER.error("[smpapi] Could not bind {}:{} — the API is not available",
+					config.bindAddress, config.port, e);
+			return;
+		}
+
+		JsonObject payload = new JsonObject();
+		payload.addProperty("minecraft", minecraftVersion);
+		payload.addProperty("mod", modVersion);
+		bus.publish("server_started", payload);
+	}
+
+	private void onServerStopping(MinecraftServer server) {
+		bus.publish("server_stopping", new JsonObject());
+
+		apiServer.stop();
+		online.clear();
+		this.server = null;
+	}
+
+	// -- game events ------------------------------------------------------------------------
+
+	private void onJoin(ServerPlayerEntity player) {
+		online.put(player.getUuid(), playerJson(player));
+
+		JsonObject payload = new JsonObject();
+		payload.add("player", playerJson(player));
+		addText(payload, Text.translatable("multiplayer.player.joined", player.getDisplayName()));
+		payload.addProperty("online", online.size());
+		bus.publish("player_join", payload);
+	}
+
+	private void onLeave(ServerPlayerEntity player) {
+		online.remove(player.getUuid());
+
+		JsonObject payload = new JsonObject();
+		payload.add("player", playerJson(player));
+		addText(payload, Text.translatable("multiplayer.player.left", player.getDisplayName()));
+		payload.addProperty("online", online.size());
+		bus.publish("player_leave", payload);
+	}
+
+	private void onChat(ServerPlayerEntity player, String message) {
+		JsonObject payload = new JsonObject();
+		payload.add("player", playerJson(player));
+		payload.addProperty("message", message);
+		addText(payload, Text.translatable("chat.type.text", player.getDisplayName(), message));
+		bus.publish("player_chat", payload);
+	}
+
+	/** Called from {@code ServerPlayerEntityMixin}. */
+	public void onPlayerDeath(ServerPlayerEntity player, DamageSource source) {
+		if (!config.events.death) {
+			return;
+		}
+
+		try {
+			JsonObject payload = new JsonObject();
+			payload.add("player", playerJson(player));
+			addText(payload, player.getDamageTracker().getDeathMessage());
+			payload.addProperty("damageType", source.getName());
+
+			Entity attacker = source.getAttacker();
+
+			if (attacker != null) {
+				JsonObject killer = new JsonObject();
+				killer.addProperty("name", attacker.getName().getString());
+
+				if (attacker instanceof ServerPlayerEntity killerPlayer) {
+					killer.addProperty("uuid", killerPlayer.getUuid().toString());
+					killer.addProperty("isPlayer", true);
+				} else {
+					killer.addProperty("isPlayer", false);
+				}
+
+				payload.add("killer", killer);
+			}
+
+			bus.publish("player_death", payload);
+		} catch (Exception e) {
+			// A feed is never worth crashing a death for.
+			SmpApiMod.LOGGER.error("[smpapi] Failed to publish a death event", e);
+		}
+	}
+
+	/** Called from {@code AdvancementFrameMixin} once the game decides to announce an advancement. */
+	public void onAdvancement(ServerPlayerEntity player, AdvancementEntry entry, AdvancementFrame frame,
+			Text announcement) {
+		if (!config.events.advancement) {
+			return;
+		}
+
+		try {
+			JsonObject advancement = new JsonObject();
+			advancement.addProperty("id", entry.id().toString());
+			advancement.addProperty("frame", frameName(frame));
+
+			Optional<AdvancementDisplay> display = entry.value().display();
+
+			if (display.isPresent()) {
+				advancement.addProperty("title", display.get().getTitle().getString());
+				advancement.addProperty("description", display.get().getDescription().getString());
+			}
+
+			JsonObject payload = new JsonObject();
+			payload.add("player", playerJson(player));
+			payload.add("advancement", advancement);
+			addText(payload, announcement);
+			bus.publish("player_advancement", payload);
+		} catch (Exception e) {
+			SmpApiMod.LOGGER.error("[smpapi] Failed to publish an advancement event", e);
+		}
+	}
+
+	/** Identity comparison: enum constant names are obfuscated at runtime, the constants are not. */
+	private static String frameName(AdvancementFrame frame) {
+		if (frame == AdvancementFrame.CHALLENGE) {
+			return "challenge";
+		}
+
+		if (frame == AdvancementFrame.GOAL) {
+			return "goal";
+		}
+
+		return "task";
+	}
+
+	// -- ApiBackend -------------------------------------------------------------------------
+
+	@Override
+	public JsonObject status() {
+		MinecraftServer current = server;
+
+		JsonObject status = new JsonObject();
+		status.addProperty("ok", true);
+		status.addProperty("online", current != null);
+		status.addProperty("minecraft", minecraftVersion);
+		status.addProperty("mod", modVersion);
+		status.addProperty("protocol", ApiServer.PROTOCOL_VERSION);
+		status.addProperty("sessionId", bus.sessionId());
+		status.addProperty("seq", bus.currentSeq());
+		status.addProperty("uptimeMillis", startedAtMillis == 0 ? 0 : System.currentTimeMillis() - startedAtMillis);
+		status.addProperty("chatEnabled", config.chat.enabled);
+
+		JsonObject playerInfo = new JsonObject();
+		playerInfo.addProperty("online", online.size());
+		playerInfo.addProperty("max", maxPlayers);
+		playerInfo.add("list", players());
+		status.add("players", playerInfo);
+
+		if (current != null) {
+			float mspt = current.getAverageTickTime();
+			status.addProperty("mspt", round(mspt));
+			status.addProperty("tps", round(mspt <= 0 ? 20.0f : Math.min(20.0f, 1000.0f / mspt)));
+		}
+
+		return status;
+	}
+
+	@Override
+	public JsonArray players() {
+		JsonArray list = new JsonArray();
+
+		for (JsonObject player : online.values()) {
+			list.add(player.deepCopy());
+		}
+
+		return list;
+	}
+
+	@Override
+	public JsonArray mods(boolean includeNested, boolean includeBuiltin) {
+		return modCatalog.mods(includeNested, includeBuiltin);
+	}
+
+	@Override
+	public ModIcon modIcon(String modId) {
+		return modCatalog.icon(modId);
+	}
+
+	@Override
+	public ChatResult sendChat(String nickname, String message) {
+		if (!config.chat.enabled) {
+			return ChatResult.error("chat_disabled", "site chat is disabled in smpapi.json");
+		}
+
+		MinecraftServer current = server;
+
+		if (current == null) {
+			return ChatResult.error("server_unavailable", "the Minecraft server is not running");
+		}
+
+		String cleanNickname = sanitise(nickname, config.chat.maxNicknameLength);
+
+		if (cleanNickname == null) {
+			return ChatResult.error("bad_nickname",
+					"nickname must be 1-" + config.chat.maxNicknameLength + " printable characters");
+		}
+
+		String cleanMessage = sanitise(message, config.chat.maxMessageLength);
+
+		if (cleanMessage == null) {
+			return ChatResult.error("bad_message",
+					"message must be 1-" + config.chat.maxMessageLength + " printable characters");
+		}
+
+		String rendered = render(config.chat.format, cleanNickname, cleanMessage);
+
+		current.execute(() -> {
+			try {
+				current.getPlayerManager().broadcast(Text.literal(rendered), false);
+
+				JsonObject payload = new JsonObject();
+				payload.addProperty("nickname", cleanNickname);
+				payload.addProperty("message", cleanMessage);
+				payload.addProperty("text", SECTION_CODE.matcher(rendered).replaceAll(""));
+				bus.publish("web_chat", payload);
+			} catch (Exception e) {
+				SmpApiMod.LOGGER.error("[smpapi] Failed to broadcast a site message", e);
+			}
+		});
+
+		return ChatResult.accepted();
+	}
+
+	// -- helpers ----------------------------------------------------------------------------
+
+	/**
+	 * Drops anything that could break the chat line or forge formatting, trims, and truncates.
+	 *
+	 * @return the cleaned value, or {@code null} if nothing usable is left
+	 */
+	static String sanitise(String raw, int maxLength) {
+		if (raw == null) {
+			return null;
+		}
+
+		StringBuilder out = new StringBuilder(Math.min(raw.length(), maxLength));
+
+		raw.codePoints().forEach(codePoint -> {
+			if (out.length() >= maxLength) {
+				return;
+			}
+
+			// No control characters (newlines included) and no section sign: a site visitor does not
+			// get to colour their own text or fake a second chat line.
+			if (codePoint == '§' || Character.isISOControl(codePoint)) {
+				return;
+			}
+
+			out.appendCodePoint(codePoint);
+		});
+
+		String cleaned = out.toString().trim();
+		return cleaned.isEmpty() ? null : cleaned;
+	}
+
+	/**
+	 * Applies the configured chat format.
+	 *
+	 * <p>Colour codes are translated first and placeholders second, in a single pass, so a nickname
+	 * containing {@code &c} or the literal text {@code %message%} cannot inject anything.
+	 */
+	static String render(String format, String nickname, String message) {
+		String withColours = AMPERSAND_CODE.matcher(format).replaceAll("§$1");
+
+		Matcher matcher = PLACEHOLDER.matcher(withColours);
+		StringBuilder out = new StringBuilder(withColours.length() + nickname.length() + message.length());
+
+		while (matcher.find()) {
+			String replacement = matcher.group(1).equals("nickname") ? nickname : message;
+			matcher.appendReplacement(out, Matcher.quoteReplacement(replacement));
+		}
+
+		matcher.appendTail(out);
+		return out.toString();
+	}
+
+	private static JsonObject playerJson(ServerPlayerEntity player) {
+		JsonObject json = new JsonObject();
+		json.addProperty("uuid", player.getUuid().toString());
+
+		String name = player.getName().getString();
+		json.addProperty("name", name);
+
+		String displayName = player.getDisplayName() == null ? null : player.getDisplayName().getString();
+
+		if (displayName != null && !displayName.equals(name)) {
+			json.addProperty("displayName", displayName);
+		}
+
+		return json;
+	}
+
+	/** Adds the rendered English string plus, if configured, the raw component for styled rendering. */
+	private void addText(JsonObject payload, Text text) {
+		if (text == null) {
+			return;
+		}
+
+		payload.addProperty("text", text.getString());
+
+		if (!config.includeComponentJson) {
+			return;
+		}
+
+		MinecraftServer current = server;
+
+		if (current == null) {
+			return;
+		}
+
+		try {
+			JsonElement component = TextCodecs.CODEC
+					.encodeStart(current.getRegistryManager().getOps(JsonOps.INSTANCE), text)
+					.getOrThrow();
+			payload.add("component", component);
+		} catch (Exception e) {
+			// Styled rendering is a nicety; the plain string is always there.
+			SmpApiMod.LOGGER.debug("[smpapi] Could not serialise a text component", e);
+		}
+	}
+
+	private static double round(double value) {
+		return Math.round(value * 100.0) / 100.0;
+	}
+}
