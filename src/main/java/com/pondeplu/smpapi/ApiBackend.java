@@ -17,6 +17,15 @@ public interface ApiBackend {
 	/** One object per online player. */
 	JsonArray players();
 
+	/** Online count, max and the list — the part of the server list that actually moves. */
+	JsonObject playersSnapshot();
+
+	/**
+	 * The server-list ping a Minecraft client would see — MOTD, version, player counts and the
+	 * server icon — so a website does not need a third-party status service to render it.
+	 */
+	JsonObject serverList();
+
 	/** Validates and queues a message from the site. Returns immediately. */
 	ChatResult sendChat(String nickname, String message);
 

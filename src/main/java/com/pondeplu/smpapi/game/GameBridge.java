@@ -1,6 +1,7 @@
 package com.pondeplu.smpapi.game;
 
 import java.io.IOException;
+import java.util.Base64;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -22,6 +23,7 @@ import net.minecraft.advancement.AdvancementFrame;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.damage.DamageSource;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.ServerMetadata;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.text.Text;
 import net.minecraft.text.TextCodecs;
@@ -49,6 +51,8 @@ public final class GameBridge implements ApiBackend {
 
 	private final SmpApiConfig config;
 	private final EventBus bus;
+	/** A second stream carrying only the online-player list, so status clients see nothing else. */
+	private final EventBus playersBus = new EventBus(1);
 	private final ApiServer apiServer;
 	private final ModCatalog modCatalog = new ModCatalog();
 	private final String modVersion;
@@ -66,7 +70,7 @@ public final class GameBridge implements ApiBackend {
 		this.bus = bus;
 		this.modVersion = modVersion;
 		this.minecraftVersion = minecraftVersion;
-		this.apiServer = new ApiServer(config, bus, this, modVersion, minecraftVersion);
+		this.apiServer = new ApiServer(config, bus, playersBus, this, modVersion, minecraftVersion);
 	}
 
 	public EventBus bus() {
@@ -112,6 +116,7 @@ public final class GameBridge implements ApiBackend {
 		payload.addProperty("minecraft", minecraftVersion);
 		payload.addProperty("mod", modVersion);
 		bus.publish("server_started", payload);
+		publishPlayers();
 	}
 
 	private void onServerStopping(MinecraftServer server) {
@@ -132,6 +137,7 @@ public final class GameBridge implements ApiBackend {
 		addText(payload, Text.translatable("multiplayer.player.joined", player.getDisplayName()));
 		payload.addProperty("online", online.size());
 		bus.publish("player_join", payload);
+		publishPlayers();
 	}
 
 	private void onLeave(ServerPlayerEntity player) {
@@ -142,6 +148,7 @@ public final class GameBridge implements ApiBackend {
 		addText(payload, Text.translatable("multiplayer.player.left", player.getDisplayName()));
 		payload.addProperty("online", online.size());
 		bus.publish("player_leave", payload);
+		publishPlayers();
 	}
 
 	private void onChat(ServerPlayerEntity player, String message) {
@@ -259,6 +266,75 @@ public final class GameBridge implements ApiBackend {
 		}
 
 		return status;
+	}
+
+	/**
+	 * Pushes the online list to status clients.
+	 *
+	 * <p>Called straight from join and leave rather than polled: those are the only two things that
+	 * change who is online, so there is nothing to poll for.
+	 */
+	private void publishPlayers() {
+		try {
+			playersBus.publish("players", playersSnapshot());
+		} catch (Exception e) {
+			SmpApiMod.LOGGER.error("[smpapi] Failed to publish the player list", e);
+		}
+	}
+
+	/** Who is online right now. The live half of the server list. */
+	public JsonObject playersSnapshot() {
+		JsonObject snapshot = new JsonObject();
+		snapshot.addProperty("online", online.size());
+		snapshot.addProperty("max", maxPlayers);
+		snapshot.add("list", players());
+		return snapshot;
+	}
+
+	@Override
+	public JsonObject serverList() {
+		JsonObject out = new JsonObject();
+		MinecraftServer current = server;
+
+		out.addProperty("online", current != null);
+
+		if (current == null) {
+			return out;
+		}
+
+		out.addProperty("port", current.getServerPort());
+
+		ServerMetadata metadata = current.getServerMetadata();
+
+		if (metadata != null) {
+			JsonObject motd = new JsonObject();
+			// Raw keeps the section signs so a site can colour it; clean is ready to print.
+			String raw = metadata.description().getString();
+			motd.addProperty("raw", raw);
+			motd.addProperty("clean", SECTION_CODE.matcher(raw).replaceAll(""));
+			out.add("motd", motd);
+
+			metadata.version().ifPresent(version -> {
+				out.addProperty("version", version.gameVersion());
+				out.addProperty("protocol", version.protocolVersion());
+			});
+
+			metadata.favicon().ifPresent(favicon -> out.addProperty(
+					"icon",
+					"data:image/png;base64," + Base64.getEncoder().encodeToString(favicon.iconBytes())));
+		}
+
+		if (!out.has("version")) {
+			out.addProperty("version", minecraftVersion);
+		}
+
+		// Deliberately only the fixed part. Who is actually online is pushed over /v1/players,
+		// so this response stays cacheable and does not go stale the moment someone logs in.
+		JsonObject players = new JsonObject();
+		players.addProperty("max", maxPlayers);
+		out.add("players", players);
+
+		return out;
 	}
 
 	@Override

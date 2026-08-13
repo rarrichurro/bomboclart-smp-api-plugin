@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -48,6 +49,8 @@ public final class ApiServer {
 
 	private final SmpApiConfig config;
 	private final EventBus bus;
+	/** Carries only the online-player list; /v1/players subscribes here instead of the feed. */
+	private final EventBus playersBus;
 	private final ApiBackend backend;
 	private final String modVersion;
 	private final String minecraftVersion;
@@ -60,10 +63,11 @@ public final class ApiServer {
 	private volatile ServerSocket serverSocket;
 	private volatile boolean running;
 
-	public ApiServer(SmpApiConfig config, EventBus bus, ApiBackend backend, String modVersion,
-			String minecraftVersion) {
+	public ApiServer(SmpApiConfig config, EventBus bus, EventBus playersBus, ApiBackend backend,
+			String modVersion, String minecraftVersion) {
 		this.config = config;
 		this.bus = bus;
+		this.playersBus = playersBus;
 		this.backend = backend;
 		this.modVersion = modVersion;
 		this.minecraftVersion = minecraftVersion;
@@ -236,22 +240,36 @@ public final class ApiServer {
 				}
 			}
 			case "/v1/players" -> {
+				if (request.isWebSocketUpgrade()) {
+					handleWebSocket(socket, in, out, request, playersBus, this::playersFrame);
+				} else if (requireMethod(out, request, "GET")) {
+					respondJson(out, request, 200, playersFrame());
+				}
+			}
+			case "/v1/players/sse" -> {
 				if (requireMethod(out, request, "GET")) {
-					JsonObject body = new JsonObject();
-					body.add("players", backend.players());
-					respondJson(out, request, 200, body.toString());
+					handleSse(socket, out, request, playersBus, this::playersFrame);
 				}
 			}
 			case "/v1/events" -> {
 				if (request.isWebSocketUpgrade()) {
-					handleWebSocket(socket, in, out, request);
+					handleWebSocket(socket, in, out, request, bus, null);
 				} else if (requireMethod(out, request, "GET")) {
 					respondJson(out, request, 200, recentEventsJson(request));
 				}
 			}
 			case "/v1/events/sse" -> {
 				if (requireMethod(out, request, "GET")) {
-					handleSse(socket, out, request);
+					handleSse(socket, out, request, bus, null);
+				}
+			}
+			case "/v1/serverlist" -> {
+				// Plain HTTP on purpose: motd, icon and version change about as often as the server
+				// restarts, so this is cacheable. Who is online lives on /v1/players instead.
+				if (requireMethod(out, request, "GET")) {
+					respond(out, request, 200, "application/json; charset=utf-8",
+							serverListFrame().getBytes(StandardCharsets.UTF_8), null,
+							"public, max-age=60");
 				}
 			}
 			case "/v1/chat" -> {
@@ -420,8 +438,8 @@ public final class ApiServer {
 
 	// -- streaming --------------------------------------------------------------------------
 
-	private void handleWebSocket(Socket socket, InputStream in, OutputStream out, HttpRequest request)
-			throws IOException {
+	private void handleWebSocket(Socket socket, InputStream in, OutputStream out, HttpRequest request,
+			EventBus stream, Supplier<String> primer) throws IOException {
 		String key = request.header("sec-websocket-key");
 		String version = request.header("sec-websocket-version");
 
@@ -448,12 +466,18 @@ public final class ApiServer {
 		out.flush();
 
 		String label = "ws " + remoteName(socket);
-		WebSocketConnection connection = new WebSocketConnection(socket, in, out, bus,
+		WebSocketConnection connection = new WebSocketConnection(socket, in, out, stream,
 				config.keepAliveSeconds, label, this::onWebSocketMessage, streams::remove);
 
 		streams.put(connection, Boolean.TRUE);
 		connection.sendJson(helloFrame());
-		subscribe(connection, request);
+
+		// Status streams open with the current snapshot, so a client never waits for a change.
+		if (primer != null) {
+			connection.sendJson(primer.get());
+		}
+
+		subscribe(connection, request, stream);
 		connection.startWriter();
 
 		SmpApiMod.LOGGER.info("[smpapi] {} connected", label);
@@ -461,7 +485,8 @@ public final class ApiServer {
 		SmpApiMod.LOGGER.info("[smpapi] {} disconnected", label);
 	}
 
-	private void handleSse(Socket socket, OutputStream out, HttpRequest request) throws IOException {
+	private void handleSse(Socket socket, OutputStream out, HttpRequest request, EventBus stream,
+			Supplier<String> primer) throws IOException {
 		StringBuilder head = new StringBuilder(256);
 		head.append("HTTP/1.1 200 OK\r\n")
 				.append("Content-Type: text/event-stream; charset=utf-8\r\n")
@@ -480,12 +505,17 @@ public final class ApiServer {
 		socket.setSoTimeout(0);
 
 		String label = "sse " + remoteName(socket);
-		SseConnection connection = new SseConnection(socket, out, bus, config.keepAliveSeconds,
+		SseConnection connection = new SseConnection(socket, out, stream, config.keepAliveSeconds,
 				label, streams::remove);
 
 		streams.put(connection, Boolean.TRUE);
 		connection.sendJson(helloFrame());
-		subscribe(connection, request);
+
+		if (primer != null) {
+			connection.sendJson(primer.get());
+		}
+
+		subscribe(connection, request, stream);
 
 		SmpApiMod.LOGGER.info("[smpapi] {} connected", label);
 		connection.run();
@@ -493,7 +523,7 @@ public final class ApiServer {
 	}
 
 	/** Replays what the client missed, using {@code since} or {@code Last-Event-ID}. */
-	private void subscribe(StreamConnection connection, HttpRequest request) {
+	private void subscribe(StreamConnection connection, HttpRequest request, EventBus stream) {
 		long since = request.queryLong("since", -1);
 
 		if (since < 0) {
@@ -509,7 +539,23 @@ public final class ApiServer {
 		}
 
 		int backfill = clamp(request.queryInt("backfill", 0), 0, config.historySize);
-		bus.subscribe(connection, since, backfill);
+		stream.subscribe(connection, since, backfill);
+	}
+
+	/** The server's identity: motd, icon, version, port. Slow-moving, so it is fetched not streamed. */
+	private String serverListFrame() {
+		JsonObject frame = backend.serverList();
+		frame.addProperty("type", "server_list");
+		frame.addProperty("time", System.currentTimeMillis());
+		return frame.toString();
+	}
+
+	/** Who is online, as a frame identical to what the stream pushes on every change. */
+	private String playersFrame() {
+		JsonObject frame = backend.playersSnapshot();
+		frame.addProperty("type", "players");
+		frame.addProperty("time", System.currentTimeMillis());
+		return frame.toString();
 	}
 
 	private String helloFrame() {

@@ -135,11 +135,12 @@ browser WebSockets — as a subprotocol pair: `new WebSocket(url, ["bearer", tok
 | ------ | ---- | ------- |
 | `GET`  | `/v1/health` | Liveness. No auth. |
 | `GET`  | `/v1/status` | Version, uptime, player counts, MSPT/TPS. |
-| `GET`  | `/v1/players` | Online players. |
 | `GET`  | `/v1/events` | Recent events as JSON (`?since=`, `?limit=`). |
 | `GET`  | `/v1/events` + `Upgrade: websocket` | Live feed, and the channel for sending chat. |
 | `GET`  | `/v1/events/sse` | Same feed as Server-Sent Events (`?since=`, `?backfill=`, `Last-Event-ID`). |
 | `POST` | `/v1/chat` | Send one chat message. |
+| `GET`  | `/v1/serverlist` | The server-list ping: MOTD, icon, version, protocol, max players. Cacheable. |
+| `GET`  | `/v1/players` | Who is online. Add `Upgrade: websocket`, or use `/v1/players/sse`, to stream it. |
 | `GET`  | `/v1/mods` | Installed mods (`?nested=true`, `?builtin=true`). |
 | `GET`  | `/v1/mods/{id}/icon` | That mod's icon, straight out of its jar. |
 
@@ -205,6 +206,34 @@ and you get back `{"type":"ok","id":"your-correlation-id"}` or
 independent frames and may arrive in either order — that is what `id` is for. `{"type":"ping"}` is
 answered with `{"type":"pong"}` if you want an application-level heartbeat on top of the protocol
 pings the server already sends every `keepAliveSeconds`.
+
+### Server list and players
+
+`GET /v1/serverlist` is the server-list ping a Minecraft client would see, so a website does not
+need a third-party status service:
+
+```json
+{
+  "online": true,
+  "port": 25565,
+  "motd": { "raw": "A Minecraft Server", "clean": "A Minecraft Server" },
+  "version": "1.21.11",
+  "protocol": 774,
+  "icon": "data:image/png;base64,…",
+  "players": { "max": 20 }
+}
+```
+
+It is deliberately the *slow* half — MOTD, icon and version change about as often as the server
+restarts — so it is plain HTTP with `Cache-Control: public, max-age=60`.
+
+Who is actually online is the fast half, and lives on **`/v1/players`**: fetch it, or stream it with
+`Upgrade: websocket` or `/v1/players/sse`. The stream opens with the current list and then pushes a
+new one whenever somebody joins or leaves — no polling, and nothing is sent while nothing changes.
+
+```json
+{ "type": "players", "online": 2, "max": 20, "list": [{ "uuid": "…", "name": "Steve" }] }
+```
 
 ### The mod list
 
