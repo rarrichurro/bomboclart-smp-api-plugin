@@ -18,6 +18,7 @@ import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.loader.api.ModContainer;
 import net.fabricmc.loader.api.metadata.ContactInformation;
 import net.fabricmc.loader.api.metadata.ModMetadata;
+import net.fabricmc.loader.api.metadata.ModOrigin;
 import net.fabricmc.loader.api.metadata.Person;
 
 import com.pondeplu.smpapi.ApiBackend;
@@ -85,6 +86,11 @@ public final class ModCatalog {
 		mod.addProperty("environment", metadata.getEnvironment().name().toLowerCase(Locale.ROOT));
 		mod.addProperty("nested", nested);
 
+		// The jar's filename. Lets a site join this list against wherever it got the mods from —
+		// a MODS URL list in compose.yaml, for instance — on an exact key instead of guessing from
+		// the mod id, which rarely matches the filename (LuckPerms-Fabric-5.5.21.jar -> luckperms).
+		fileName(container).ifPresent(name -> mod.addProperty("file", name));
+
 		container.getContainingMod().ifPresent(parent ->
 				mod.addProperty("parent", parent.getMetadata().getId()));
 
@@ -122,6 +128,20 @@ public final class ModCatalog {
 		}
 
 		return mod;
+	}
+
+	/** The mod jar's filename, when it came from one. Nested mods report their own jar name. */
+	private static Optional<String> fileName(ModContainer container) {
+		List<Path> paths = container.getOrigin().getKind() == ModOrigin.Kind.PATH
+				? container.getOrigin().getPaths()
+				: List.of();
+
+		if (paths.isEmpty()) {
+			return Optional.empty();
+		}
+
+		Path file = paths.get(0).getFileName();
+		return file == null ? Optional.empty() : Optional.of(file.toString());
 	}
 
 	/** Reads (and caches) a mod's icon. Returns {@code null} when the mod has none. */
