@@ -24,7 +24,8 @@ Minecraft **1.21.11**, Fabric Loader **0.19.3**, Fabric API **0.140.2+1.21.11**,
 ./gradlew build
 ```
 
-The jar lands in `build/libs/smpapi-1.0.0.jar` (ignore the `-sources` one).
+The jar lands in `build/libs/smpapi-<version>.jar` (ignore the `-sources` one). Prebuilt jars are on
+the [releases page](https://github.com/rarrichurro/bomboclart-smp-api-plugin/releases).
 
 ### 2. Install into the server
 
