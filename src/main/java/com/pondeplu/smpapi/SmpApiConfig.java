@@ -74,6 +74,9 @@ public final class SmpApiConfig {
 		 */
 		public String format = "&9[Web] &7<&b%nickname%&7> &r%message%";
 
+		/** The same, for messages sent with {@code "source": "discord"}. */
+		public String discordFormat = "&6[&9Discord&6] &r<%nickname%> %message%";
+
 		public int maxNicknameLength = 24;
 		public int maxMessageLength = 256;
 
@@ -163,6 +166,10 @@ public final class SmpApiConfig {
 
 		if (chat.format == null || chat.format.isBlank()) {
 			chat.format = new Chat().format;
+		}
+
+		if (chat.discordFormat == null || chat.discordFormat.isBlank()) {
+			chat.discordFormat = new Chat().discordFormat;
 		}
 
 		chat.maxNicknameLength = clamp(chat.maxNicknameLength, 1, 64);

@@ -26,8 +26,8 @@ public interface ApiBackend {
 	 */
 	JsonObject serverList();
 
-	/** Validates and queues a message from the site. Returns immediately. */
-	ChatResult sendChat(String nickname, String message);
+	/** Validates and queues a message from outside the game. Returns immediately. */
+	ChatResult sendChat(ChatSource source, String nickname, String message);
 
 	/**
 	 * The mods this server actually loaded.
@@ -42,6 +42,31 @@ public interface ApiBackend {
 
 	/** Raw image bytes plus the MIME type to serve them as. */
 	record ModIcon(byte[] bytes, String contentType) {
+	}
+
+	/** Where a message came from, which decides how it looks in game and what the feed calls it. */
+	enum ChatSource {
+		WEB("web_chat"),
+		DISCORD("discord_chat");
+
+		public final String eventType;
+
+		ChatSource(String eventType) {
+			this.eventType = eventType;
+		}
+
+		/** The site by default, or {@code null} for a source that does not exist. */
+		public static ChatSource of(String name) {
+			if (name == null) {
+				return WEB;
+			}
+
+			return switch (name) {
+				case "web" -> WEB;
+				case "discord" -> DISCORD;
+				default -> null;
+			};
+		}
 	}
 
 	/** Outcome of a chat attempt; {@code code} is a stable machine-readable string. */

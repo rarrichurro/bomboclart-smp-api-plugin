@@ -95,6 +95,7 @@ back to the defaults below and out-of-range values are clamped rather than rejec
   "chat": {
     "enabled": true,
     "format": "&9[Web] &7<&b%nickname%&7> &r%message%",
+    "discordFormat": "&6[&9Discord&6] &r<%nickname%> %message%", // for "source": "discord"
     "maxNicknameLength": 24,
     "maxMessageLength": 256,
     "rateLimitPerMinute": 30  // per remote address, shared by HTTP and WebSocket
@@ -171,6 +172,7 @@ Every event is one JSON object:
 | `player_advancement` | `player`, `text`, `advancement: { id, frame, title, description }` |
 | `player_chat` | `player`, `message`, `text` |
 | `web_chat` | `nickname`, `message`, `text` — echo of a message the site sent |
+| `discord_chat` | the same, for a message sent with `"source": "discord"` |
 | `server_started` / `server_stopping` | `minecraft`, `mod` |
 
 `frame` is `task`, `goal` or `challenge` — the same three shapes vanilla uses in the chat line.
@@ -192,7 +194,10 @@ curl -X POST localhost:8765/v1/chat \
 `200 {"ok":true}` means accepted, not yet broadcast — the message is handed to the server thread and
 appears in game a tick later, then comes back to every feed listener as a `web_chat` event.
 
-Errors are `{"ok":false,"error":"<code>","message":"…"}` with codes `bad_nickname`, `bad_message`,
+Add `"source": "discord"` for a message from Discord. It gets `chat.discordFormat` in game and comes
+back as `discord_chat`, so a bridge can tell its own messages apart. This works over the WebSocket too.
+
+Errors are `{"ok":false,"error":"<code>","message":"…"}` with codes `bad_nickname`, `bad_message`, `bad_source`,
 `rate_limited` (429), `chat_disabled` / `server_unavailable` (503).
 
 Over the WebSocket, send:
