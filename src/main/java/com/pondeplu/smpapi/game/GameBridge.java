@@ -14,6 +14,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.mojang.serialization.JsonOps;
 
+import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
@@ -88,7 +89,9 @@ public final class GameBridge implements ApiBackend {
 		}
 
 		if (config.events.leave) {
-			ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> onLeave(handler.player));
+			// Not ServerPlayConnectionEvents.DISCONNECT, which a player without a network connection,
+			// such as a Carpet bot, never fires. They would stay online here forever.
+			ServerPlayerEvents.LEAVE.register(this::onLeave);
 		}
 
 		if (config.events.chat) {
@@ -358,7 +361,11 @@ public final class GameBridge implements ApiBackend {
 	}
 
 	@Override
-	public ChatResult sendChat(String nickname, String message) {
+	public ChatResult sendChat(ChatSource source, String nickname, String message) {
+		if (source == null) {
+			return ChatResult.error("bad_source", "source must be web or discord");
+		}
+
 		if (!config.chat.enabled) {
 			return ChatResult.error("chat_disabled", "site chat is disabled in smpapi.json");
 		}
@@ -383,7 +390,8 @@ public final class GameBridge implements ApiBackend {
 					"message must be 1-" + config.chat.maxMessageLength + " printable characters");
 		}
 
-		String rendered = render(config.chat.format, cleanNickname, cleanMessage);
+		String format = source == ChatSource.DISCORD ? config.chat.discordFormat : config.chat.format;
+		String rendered = render(format, cleanNickname, cleanMessage);
 
 		current.execute(() -> {
 			try {
@@ -393,9 +401,9 @@ public final class GameBridge implements ApiBackend {
 				payload.addProperty("nickname", cleanNickname);
 				payload.addProperty("message", cleanMessage);
 				payload.addProperty("text", SECTION_CODE.matcher(rendered).replaceAll(""));
-				bus.publish("web_chat", payload);
+				bus.publish(source.eventType, payload);
 			} catch (Exception e) {
-				SmpApiMod.LOGGER.error("[smpapi] Failed to broadcast a site message", e);
+				SmpApiMod.LOGGER.error("[smpapi] Failed to broadcast a message from outside the game", e);
 			}
 		});
 

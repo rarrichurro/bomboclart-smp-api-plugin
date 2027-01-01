@@ -393,6 +393,7 @@ public final class ApiServer {
 		}
 
 		ApiBackend.ChatResult result = backend.sendChat(
+				ApiBackend.ChatSource.of(stringOrNull(body, "source")),
 				stringOrNull(body, "nickname"),
 				stringOrNull(body, "message"));
 
@@ -617,6 +618,7 @@ public final class ApiServer {
 				}
 
 				ApiBackend.ChatResult result = backend.sendChat(
+						ApiBackend.ChatSource.of(stringOrNull(message, "source")),
 						stringOrNull(message, "nickname"),
 						stringOrNull(message, "message"));
 
