@@ -17,16 +17,16 @@ import com.mojang.serialization.JsonOps;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
-import net.minecraft.advancement.AdvancementDisplay;
-import net.minecraft.advancement.AdvancementEntry;
-import net.minecraft.advancement.AdvancementFrame;
-import net.minecraft.entity.Entity;
-import net.minecraft.entity.damage.DamageSource;
+import net.minecraft.advancements.AdvancementHolder;
+import net.minecraft.advancements.AdvancementType;
+import net.minecraft.advancements.DisplayInfo;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.ComponentSerialization;
+import net.minecraft.network.protocol.status.ServerStatus;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.ServerMetadata;
-import net.minecraft.server.network.ServerPlayerEntity;
-import net.minecraft.text.Text;
-import net.minecraft.text.TextCodecs;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.entity.Entity;
 
 import com.pondeplu.smpapi.ApiBackend;
 import com.pondeplu.smpapi.SmpApiConfig;
@@ -93,7 +93,7 @@ public final class GameBridge implements ApiBackend {
 
 		if (config.events.chat) {
 			ServerMessageEvents.CHAT_MESSAGE.register((message, sender, params) ->
-					onChat(sender, message.getSignedContent()));
+					onChat(sender, message.signedContent()));
 		}
 
 		// Deaths and advancements arrive through the two mixins, which call back into this class.
@@ -101,7 +101,7 @@ public final class GameBridge implements ApiBackend {
 
 	private void onServerStarted(MinecraftServer server) {
 		this.server = server;
-		this.maxPlayers = server.getPlayerManager().getMaxPlayerCount();
+		this.maxPlayers = server.getPlayerList().getMaxPlayers();
 		this.startedAtMillis = System.currentTimeMillis();
 
 		try {
@@ -129,38 +129,38 @@ public final class GameBridge implements ApiBackend {
 
 	// -- game events ------------------------------------------------------------------------
 
-	private void onJoin(ServerPlayerEntity player) {
-		online.put(player.getUuid(), playerJson(player));
+	private void onJoin(ServerPlayer player) {
+		online.put(player.getUUID(), playerJson(player));
 
 		JsonObject payload = new JsonObject();
 		payload.add("player", playerJson(player));
-		addText(payload, Text.translatable("multiplayer.player.joined", player.getDisplayName()));
+		addText(payload, Component.translatable("multiplayer.player.joined", player.getDisplayName()));
 		payload.addProperty("online", online.size());
 		bus.publish("player_join", payload);
 		publishPlayers();
 	}
 
-	private void onLeave(ServerPlayerEntity player) {
-		online.remove(player.getUuid());
+	private void onLeave(ServerPlayer player) {
+		online.remove(player.getUUID());
 
 		JsonObject payload = new JsonObject();
 		payload.add("player", playerJson(player));
-		addText(payload, Text.translatable("multiplayer.player.left", player.getDisplayName()));
+		addText(payload, Component.translatable("multiplayer.player.left", player.getDisplayName()));
 		payload.addProperty("online", online.size());
 		bus.publish("player_leave", payload);
 		publishPlayers();
 	}
 
-	private void onChat(ServerPlayerEntity player, String message) {
+	private void onChat(ServerPlayer player, String message) {
 		JsonObject payload = new JsonObject();
 		payload.add("player", playerJson(player));
 		payload.addProperty("message", message);
-		addText(payload, Text.translatable("chat.type.text", player.getDisplayName(), message));
+		addText(payload, Component.translatable("chat.type.text", player.getDisplayName(), message));
 		bus.publish("player_chat", payload);
 	}
 
-	/** Called from {@code ServerPlayerEntityMixin}. */
-	public void onPlayerDeath(ServerPlayerEntity player, DamageSource source) {
+	/** Called from {@code ServerPlayerMixin}. */
+	public void onPlayerDeath(ServerPlayer player, DamageSource source) {
 		if (!config.events.death) {
 			return;
 		}
@@ -168,17 +168,17 @@ public final class GameBridge implements ApiBackend {
 		try {
 			JsonObject payload = new JsonObject();
 			payload.add("player", playerJson(player));
-			addText(payload, player.getDamageTracker().getDeathMessage());
-			payload.addProperty("damageType", source.getName());
+			addText(payload, player.getCombatTracker().getDeathMessage());
+			payload.addProperty("damageType", source.getMsgId());
 
-			Entity attacker = source.getAttacker();
+			Entity attacker = source.getEntity();
 
 			if (attacker != null) {
 				JsonObject killer = new JsonObject();
 				killer.addProperty("name", attacker.getName().getString());
 
-				if (attacker instanceof ServerPlayerEntity killerPlayer) {
-					killer.addProperty("uuid", killerPlayer.getUuid().toString());
+				if (attacker instanceof ServerPlayer killerPlayer) {
+					killer.addProperty("uuid", killerPlayer.getUUID().toString());
 					killer.addProperty("isPlayer", true);
 				} else {
 					killer.addProperty("isPlayer", false);
@@ -194,9 +194,9 @@ public final class GameBridge implements ApiBackend {
 		}
 	}
 
-	/** Called from {@code AdvancementFrameMixin} once the game decides to announce an advancement. */
-	public void onAdvancement(ServerPlayerEntity player, AdvancementEntry entry, AdvancementFrame frame,
-			Text announcement) {
+	/** Called from {@code AdvancementTypeMixin} once the game decides to announce an advancement. */
+	public void onAdvancement(ServerPlayer player, AdvancementHolder entry, AdvancementType frame,
+			Component announcement) {
 		if (!config.events.advancement) {
 			return;
 		}
@@ -206,11 +206,11 @@ public final class GameBridge implements ApiBackend {
 			advancement.addProperty("id", entry.id().toString());
 			advancement.addProperty("frame", frameName(frame));
 
-			Optional<AdvancementDisplay> display = entry.value().display();
+			Optional<DisplayInfo> display = entry.value().display();
 
 			if (display.isPresent()) {
-				advancement.addProperty("title", display.get().getTitle().getString());
-				advancement.addProperty("description", display.get().getDescription().getString());
+				advancement.addProperty("title", display.get().title().getString());
+				advancement.addProperty("description", display.get().description().getString());
 			}
 
 			JsonObject payload = new JsonObject();
@@ -223,13 +223,12 @@ public final class GameBridge implements ApiBackend {
 		}
 	}
 
-	/** Identity comparison: enum constant names are obfuscated at runtime, the constants are not. */
-	private static String frameName(AdvancementFrame frame) {
-		if (frame == AdvancementFrame.CHALLENGE) {
+	private static String frameName(AdvancementType frame) {
+		if (frame == AdvancementType.CHALLENGE) {
 			return "challenge";
 		}
 
-		if (frame == AdvancementFrame.GOAL) {
+		if (frame == AdvancementType.GOAL) {
 			return "goal";
 		}
 
@@ -260,7 +259,7 @@ public final class GameBridge implements ApiBackend {
 		status.add("players", playerInfo);
 
 		if (current != null) {
-			float mspt = current.getAverageTickTime();
+			float mspt = current.getCurrentSmoothedTickTime();
 			status.addProperty("mspt", round(mspt));
 			status.addProperty("tps", round(mspt <= 0 ? 20.0f : Math.min(20.0f, 1000.0f / mspt)));
 		}
@@ -302,9 +301,9 @@ public final class GameBridge implements ApiBackend {
 			return out;
 		}
 
-		out.addProperty("port", current.getServerPort());
+		out.addProperty("port", current.getPort());
 
-		ServerMetadata metadata = current.getServerMetadata();
+		ServerStatus metadata = current.getStatus();
 
 		if (metadata != null) {
 			JsonObject motd = new JsonObject();
@@ -315,8 +314,8 @@ public final class GameBridge implements ApiBackend {
 			out.add("motd", motd);
 
 			metadata.version().ifPresent(version -> {
-				out.addProperty("version", version.gameVersion());
-				out.addProperty("protocol", version.protocolVersion());
+				out.addProperty("version", version.name());
+				out.addProperty("protocol", version.protocol());
 			});
 
 			metadata.favicon().ifPresent(favicon -> out.addProperty(
@@ -388,7 +387,7 @@ public final class GameBridge implements ApiBackend {
 
 		current.execute(() -> {
 			try {
-				current.getPlayerManager().broadcast(Text.literal(rendered), false);
+				current.getPlayerList().broadcastSystemMessage(Component.literal(rendered), false);
 
 				JsonObject payload = new JsonObject();
 				payload.addProperty("nickname", cleanNickname);
@@ -456,9 +455,9 @@ public final class GameBridge implements ApiBackend {
 		return out.toString();
 	}
 
-	private static JsonObject playerJson(ServerPlayerEntity player) {
+	private static JsonObject playerJson(ServerPlayer player) {
 		JsonObject json = new JsonObject();
-		json.addProperty("uuid", player.getUuid().toString());
+		json.addProperty("uuid", player.getUUID().toString());
 
 		String name = player.getName().getString();
 		json.addProperty("name", name);
@@ -473,7 +472,7 @@ public final class GameBridge implements ApiBackend {
 	}
 
 	/** Adds the rendered English string plus, if configured, the raw component for styled rendering. */
-	private void addText(JsonObject payload, Text text) {
+	private void addText(JsonObject payload, Component text) {
 		if (text == null) {
 			return;
 		}
@@ -491,8 +490,8 @@ public final class GameBridge implements ApiBackend {
 		}
 
 		try {
-			JsonElement component = TextCodecs.CODEC
-					.encodeStart(current.getRegistryManager().getOps(JsonOps.INSTANCE), text)
+			JsonElement component = ComponentSerialization.CODEC
+					.encodeStart(current.registryAccess().createSerializationContext(JsonOps.INSTANCE), text)
 					.getOrThrow();
 			payload.add("component", component);
 		} catch (Exception e) {

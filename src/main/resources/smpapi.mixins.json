@@ -2,10 +2,10 @@
 	"required": true,
 	"minVersion": "0.8",
 	"package": "com.pondeplu.smpapi.mixin",
-	"compatibilityLevel": "JAVA_21",
+	"compatibilityLevel": "JAVA_25",
 	"mixins": [
-		"AdvancementFrameMixin",
-		"ServerPlayerEntityMixin"
+		"AdvancementTypeMixin",
+		"ServerPlayerMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

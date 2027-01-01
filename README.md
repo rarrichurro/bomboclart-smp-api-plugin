@@ -12,7 +12,7 @@ can:
 > It only runs server-side; players do not need to install anything.
 
 Built and tested against the exact versions in `bomboclart-smp-server/compose.yaml`:
-Minecraft **1.21.11**, Fabric Loader **0.19.3**, Fabric API **0.140.2+1.21.11**, Java **21**.
+Minecraft **26.4.1**, Fabric Loader **0.20.1**, Fabric API **0.170.1+26.4.1**, Java **25**.
 
 ---
 
@@ -473,7 +473,7 @@ socket.send(JSON.stringify({ type: "chat", id: "1", nickname: "River", message: 
 - The mod list is cached at first request — it cannot change while the server is running.
 - There are no in-game commands. The token lives in `config/smpapi.json`; anyone who can read that
   file is already an operator.
-- `fabric.mod.json` allows `~1.21.11`, so a Minecraft patch release will load this mod. The two
+- `fabric.mod.json` allows `~26.4.1`, so a Minecraft patch release will load this mod. The two
   mixin targets are the only version-sensitive part — re-check them before bumping Minecraft, or the
   server will refuse to start with a mixin injection error.
 
@@ -497,17 +497,17 @@ src/main/java/com/pondeplu/smpapi/
 │   └── ModCatalog.java     installed mods + icons
 ├── http/                   HTTP, WebSocket (RFC 6455), SSE, auth, rate limiting
 └── mixin/
-    ├── ServerPlayerEntityMixin.java   player deaths
-    └── AdvancementFrameMixin.java     advancement announcements
+    ├── ServerPlayerMixin.java      player deaths
+    └── AdvancementTypeMixin.java   advancement announcements
 ```
 
 Two mixins, both deliberate:
 
-- `ServerPlayerEntity#onDeath` — Fabric's `ServerLivingEntityEvents.AFTER_DEATH` is injected into
-  `LivingEntity#onDeath`, and `ServerPlayerEntity` overrides that method **without calling
+- `ServerPlayer#die` — Fabric's `ServerLivingEntityEvents.AFTER_DEATH` is injected into
+  `LivingEntity#die`, and `ServerPlayer` overrides that method **without calling
   `super`**, so the event never fires for players.
-- `AdvancementFrame#getChatAnnouncementText` — Fabric API has no advancement event, and this is the
-  one method vanilla calls to build the announcement (its only caller is `PlayerAdvancementTracker`).
+- `AdvancementType#createAnnouncement` — Fabric API has no advancement event, and this is the
+  one method vanilla calls to build the announcement (its only caller is `PlayerAdvancements`).
 
 Everything else runs on public Fabric API events, and the HTTP/WebSocket stack is plain Java with no
 third-party dependencies — nothing to bundle, nothing to keep in sync with the server's classpath.
